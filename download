@@ -1,0 +1,10 @@
+/node_modules
+/.next
+/.netlify
+/.env*
+*.tar
+*.tar.gz
+__pycache__/
+*.py[cod]
+/data/
+
