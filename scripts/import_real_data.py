@@ -10,7 +10,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import zipfile
-from concurrent.futures import ThreadPoolExecutor
+import gzip
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -20,14 +20,21 @@ ROOT = Path(__file__).resolve().parents[1]
 DATA = ROOT / "data"
 OUTPUT = ROOT / "app" / "data" / "real-parcels.json"
 STATUS_OUTPUT = ROOT / "app" / "data" / "refresh-status.json"
-GEOCODE_CACHE = DATA / "nj-geocodes.json"
-CHESTER_GEOCODE_CACHE = DATA / "chester-geocodes.json"
+CATALOG = ROOT / 'public' / 'inventory.bin'
 CHECKED = datetime.now(timezone.utc).date().isoformat()
 CHESTER_PARCELS_URL = "https://services.arcgis.com/G4S1dGvn7PIgYd6Y/arcgis/rest/services/Parcels_owners/FeatureServer/0/query"
 NJ_CODES_URL = "https://www.nj.gov/treasury/taxation/documents/excel/lpt/CDcodes.xlsx"
-NJ_ARCHIVE_URL = "https://www.nj.gov/treasury/taxation/pdf/lpt/modiv-2026.zip"
-NJ_ARCHIVE = DATA / "modiv-2026.zip"
-NJ_ARCHIVE_META = DATA / "modiv-2026.meta.json"
+NJ_YEAR = 2026
+
+
+def discover_release():
+    url = "https://www.nj.gov/treasury/taxation/lpt/statdata.shtml"
+    with urllib.request.urlopen(url, timeout=45) as response:
+        years = re.findall(r"modiv-(20[0-9]{2})\.zip", response.read().decode("utf8", "replace"), re.I)
+    if not years or int(max(years)) < NJ_YEAR:
+        raise RuntimeError("Could not confirm NJ assessment release")
+    return int(max(years))
+
 
 CHESTER_MUNICIPALITIES = {
     1: "West Chester", 2: "Malvern", 3: "Kennett Square", 4: "Avondale",
@@ -76,10 +83,18 @@ def number(value: str) -> int:
 
 
 def deed_year(raw: str) -> int:
-    if len(raw) != 6 or raw == "000000":
+    if len(raw) != 6 or not raw.isdigit() or raw == "000000":
         return 0
     yy = int(raw[-2:])
-    return 2000 + yy if yy <= 26 else 1900 + yy
+    return 2000 + yy if yy <= NJ_YEAR % 100 else 1900 + yy
+
+
+def deed_date(raw):
+    try:
+        year = deed_year(raw)
+        return datetime(year, int(raw[:2]), int(raw[2:4])).date().isoformat()
+    except ValueError:
+        return ""
 
 
 def owner_type(name: str) -> str:
@@ -110,6 +125,9 @@ def load_nj_municipalities() -> dict[str, str]:
 
 def refresh_nj_archive() -> Path:
     """Download the official NJ archive only when the state file has changed."""
+    NJ_ARCHIVE = DATA / f"modiv-{NJ_YEAR}.zip"
+    NJ_ARCHIVE_META = DATA / f"modiv-{NJ_YEAR}.meta.json"
+    NJ_ARCHIVE_URL = f"https://www.nj.gov/treasury/taxation/pdf/lpt/modiv-{NJ_YEAR}.zip"
     DATA.mkdir(parents=True, exist_ok=True)
     metadata = json.loads(NJ_ARCHIVE_META.read_text(encoding="utf-8")) if NJ_ARCHIVE_META.exists() else {}
     headers = {"User-Agent": "Matt's Deal Screener daily public-data refresh"}
@@ -137,10 +155,6 @@ def refresh_nj_archive() -> Path:
         if error.code != 304 or not NJ_ARCHIVE.exists():
             raise
         print("Official NJ MOD-IV archive is unchanged")
-    except Exception:
-        if not NJ_ARCHIVE.exists():
-            raise
-        print("NJ source was temporarily unavailable; using the last verified archive")
     finally:
         temporary.unlink(missing_ok=True)
     return NJ_ARCHIVE
@@ -149,6 +163,8 @@ def refresh_nj_archive() -> Path:
 def nj_candidates(stream, county: str, municipalities: dict[str, str]) -> list[dict]:
     rows = []
     for line in stream:
+        if line[55:58].strip() not in {"1","4A","4B","4C"}:
+            continue
         district = fw(line, 1, 4)
         municipality = municipalities.get(district)
         prop_class = fw(line, 56, 58)
@@ -168,16 +184,19 @@ def nj_candidates(stream, county: str, municipalities: dict[str, str]) -> list[d
         zoning = fw(line, 168, 171) or "Not supplied"
         mailing = ", ".join(x for x in (fw(line, 211, 235), fw(line, 236, 260), fw(line, 261, 269)) if x)
         year = number(fw(line, 416, 419))
-        sale_year = deed_year(fw(line, 307, 312))
-        delinquent = fw(line, 359, 359).upper() in {"Y", "D"}
+        date = deed_date(fw(line, 307, 312))
+        sale_year = int(date[:4]) if date else 0
+        tax_code = fw(line,359,359).upper()
         under = 95 if prop_class == "1" else max(60, min(90, round(92 - ratio * 50)))
         regulatory = 60 if zoning != "Not supplied" else 45
-        motivation = 45 + (15 if sale_year and sale_year <= 2005 else 0) + (25 if delinquent else 0)
+        motivation = 45 + (15 if sale_year and sale_year <= NJ_YEAR-20 else 0)
         strategic = 88 if total <= 300_000 else 82 if total <= 500_000 else 74
         parcel_id = f"{district}-{block}-{lot}" + (f"-{qualifier}" if qualifier else "")
         lot_sf = round(acres * 43_560) if acres else 0
         rows.append({
             "id": parcel_id,
+            "deedDate": date, "salePrice": number(fw(line,313,321)),
+            "book": fw(line,296,300), "page": fw(line,301,305),
             "owner": "Owner name redacted in NJ public export",
             "ownerType": "Public record redacted",
             "addressBase": location,
@@ -189,8 +208,8 @@ def nj_candidates(stream, county: str, municipalities: dict[str, str]) -> list[d
             "land": land,
             "improvement": improvement,
             "zoning": zoning,
-            "flags": ["Official 2026 assessment", "Vacant land" if prop_class == "1" else f"Class {prop_class}"],
-            "delinquency": "Delinquency flag present" if delinquent else "Not indicated in MOD-IV",
+            "flags": [f"Official {NJ_YEAR} assessment", "Vacant land" if prop_class == "1" else f"Class {prop_class}"],
+            "delinquency": f"MOD-IV code {tax_code} — verify with collector" if tax_code else "Balance not verified", "taxCode": tax_code,
             "approvals": "Not researched",
             "factors": {"underutilization": under, "regulatory": regulatory, "motivation": min(100, motivation), "fit": strategic, "intelligence": 50},
             "reason": f"Official MOD-IV record: {'vacant land' if prop_class == '1' else 'low improvement-to-land ratio'}; {acres:.2f} acres; ${land:,} land and ${improvement:,} improvements.",
@@ -198,71 +217,14 @@ def nj_candidates(stream, county: str, municipalities: dict[str, str]) -> list[d
             "status": "Unreviewed",
             "state": "NJ",
             "county": county,
-            "sourceName": "NJ Division of Taxation 2026 MOD-IV",
+            "sourceName": f"NJ Division of Taxation {NJ_YEAR} MOD-IV",
             "sourceUrl": "https://www.nj.gov/treasury/taxation/lpt/statdata.shtml",
-            "sourceDate": "2026 assessment list",
+            "sourceDate": f"{NJ_YEAR} assessment list",
             "sourceChecked": CHECKED,
             "sourceNote": "Owner names are redacted in the statewide public export. Building square footage, approvals, tax balance, and environmental constraints still require verification.",
             "_rank": under * .30 + regulatory * .25 + motivation * .20 + strategic * .15 + 50 * .10,
         })
-    # Keep a deeper reserve because rural property-location strings do not always
-    # resolve through the Census geocoder. The geocoder stops once a county has 12.
-    return sorted(rows, key=lambda x: x["_rank"], reverse=True)[:120]
-
-
-def geocode_nj(rows: list[dict], per_county: int = 12) -> list[dict]:
-    cache = json.loads(GEOCODE_CACHE.read_text(encoding="utf-8")) if GEOCODE_CACHE.exists() else {}
-
-    def lookup(key: str) -> tuple[str, str]:
-        if key in cache:
-            return key, cache[key]
-        try:
-            params = urllib.parse.urlencode({
-                "address": key,
-                "benchmark": "Public_AR_Current",
-                "format": "json",
-            })
-            url = "https://geocoding.geo.census.gov/geocoder/locations/onelineaddress?" + params
-            with urllib.request.urlopen(url, timeout=25) as response:
-                matches = json.load(response)["result"]["addressMatches"]
-            return key, matches[0]["matchedAddress"].title() if matches else ""
-        except Exception:
-            return key, ""
-
-    selected: list[dict] = []
-    county_counts: dict[str, int] = {}
-    counties = sorted({row["county"] for row in rows})
-    with ThreadPoolExecutor(max_workers=10) as executor:
-        for county in counties:
-            county_rows = [row for row in rows if row["county"] == county]
-            for start in range(0, len(county_rows), 20):
-                batch = county_rows[start : start + 20]
-                keyed_rows = [
-                    (row, f"{row['addressBase']}, {row['municipality']}, NJ")
-                    for row in batch
-                ]
-                missing = list(dict.fromkeys(key for _row, key in keyed_rows if key not in cache))
-                for key, result in executor.map(lookup, missing):
-                    cache[key] = result
-                for row, key in keyed_rows:
-                    standardized = cache.get(key, "")
-                    if not re.search(r"\b\d{5}(?:-\d{4})?$", standardized):
-                        continue
-                    row["address"] = re.sub(r", Nj,", ", NJ,", standardized, flags=re.IGNORECASE)
-                    row.pop("addressBase", None)
-                    row.pop("municipality", None)
-                    selected.append(row)
-                    county_counts[county] = county_counts.get(county, 0) + 1
-                    if county_counts[county] == per_county:
-                        break
-                if county_counts.get(county, 0) == per_county:
-                    break
-    GEOCODE_CACHE.write_text(json.dumps(cache, indent=2), encoding="utf-8")
-    short = {county: county_counts.get(county, 0) for county in counties if county_counts.get(county, 0) < 5}
-    if short:
-        raise RuntimeError(f"NJ counties without five verified addresses: {short}")
-    return selected
-
+    return rows
 
 def arcgis_rows() -> list[dict]:
     fields = (
@@ -291,9 +253,11 @@ def arcgis_rows() -> list[dict]:
         request = urllib.request.Request(CHESTER_PARCELS_URL, data=body)
         with urllib.request.urlopen(request, timeout=60) as response:
             payload = json.load(response)
-        features = payload.get("features", [])
+        if "features" not in payload:
+            raise RuntimeError("Missing county records")
+        features = payload["features"]
         all_rows.extend(feature["attributes"] for feature in features)
-        if len(features) < 2000:
+        if not features or (len(features)<2000 and not payload.get("exceededTransferLimit")):
             break
         offset += len(features)
     return all_rows
@@ -335,8 +299,8 @@ def chester_candidates() -> list[dict]:
         regulatory = 60 if municipality in CHESTER_URBAN_CENTERS else 45
         if plan_ref:
             regulatory += 5
-        out_of_state = not bool(re.search(r"\bPA\b", mailing.upper()))
-        motivation = 45 + (15 if deed_year_value and deed_year_value <= 2005 else 0) + (15 if out_of_state else 0)
+        out_of_state = bool(re.search(r"\b[A-Z]{2},? +[0-9]{5}",mailing.upper())) and not re.search(r"\bPA\b",mailing.upper())
+        motivation = 45 + (15 if deed_year_value and deed_year_value <= NJ_YEAR-20 else 0) + (15 if out_of_state else 0)
         if owner_type(owner) in {"Business entity", "Estate / trust"}:
             motivation += 5
         strategic = 92 if total <= 100_000 else 87 if total <= 250_000 else 80 if total <= 500_000 else 74
@@ -348,6 +312,8 @@ def chester_candidates() -> list[dict]:
         age_phrase = f"deed on record dates to {deed_year_value}" if deed_year_value else "deed date not supplied"
         rows.append({
             "id": str(raw.get("UPI") or "").strip(),
+            "deedDate": datetime.fromtimestamp(raw["DEED_REC_DATE"]/1000,tz=timezone.utc).date().isoformat() if deed_year_value else "",
+            "salePrice": number(str(raw.get("LAST_SALE_PRICE") or 0)),
             "owner": owner.title(),
             "ownerType": owner_type(owner),
             "addressBase": str(raw.get("LOC_ADDRESS") or "").title(),
@@ -375,65 +341,69 @@ def chester_candidates() -> list[dict]:
             "sourceNote": "The county parcel layer is updated weekly. Its land-use code is not municipal zoning. Building square footage/year, tax balance, zoning, approval status, and site constraints still require verification.",
             "_rank": under * .30 + regulatory * .25 + motivation * .20 + strategic * .15 + 50 * .10,
         })
-    return sorted(rows, key=lambda x: x["_rank"], reverse=True)
+    return rows
 
-
-def geocode_chester(rows: list[dict]) -> list[dict]:
-    cache = json.loads(CHESTER_GEOCODE_CACHE.read_text(encoding="utf-8")) if CHESTER_GEOCODE_CACHE.exists() else {}
-    selected = []
-    for row in rows[:400]:
-        key = f"{row['addressBase']}, {row['municipality']}, PA"
-        if key not in cache:
-            params = urllib.parse.urlencode({"address": key, "benchmark": "Public_AR_Current", "format": "json"})
-            url = "https://geocoding.geo.census.gov/geocoder/locations/onelineaddress?" + params
-            try:
-                with urllib.request.urlopen(url, timeout=20) as response:
-                    matches = json.load(response)["result"]["addressMatches"]
-                cache[key] = matches[0]["matchedAddress"].title() if matches else ""
-            except Exception:
-                cache[key] = ""
-        standardized = cache[key]
-        if not re.search(r"\b\d{5}(?:-\d{4})?$", standardized):
-            continue
-        row["address"] = standardized
-        row.pop("addressBase", None)
-        row.pop("municipality", None)
-        selected.append(row)
-        if len(selected) == 18:
-            break
-    CHESTER_GEOCODE_CACHE.write_text(json.dumps(cache, indent=2), encoding="utf-8")
-    if len(selected) < 18:
-        raise RuntimeError(f"Only {len(selected)} Chester County candidates had verified full addresses")
-    return selected
+def preserve_dates(records, previous_by_id, previous_check):
+    for row in records:
+        old = previous_by_id.get(row["id"])
+        if old is None:
+            row["addedOn"] = CHECKED
+        elif old.get("addedOn"):
+            row["addedOn"] = old["addedOn"]
+        else:
+            row["addedBy"] = old.get("addedBy") or previous_check or CHECKED
 
 
 def main() -> None:
-    previous = json.loads(OUTPUT.read_text(encoding="utf-8")) if OUTPUT.exists() else []
+    global NJ_YEAR
+    NJ_YEAR = discover_release()
+    previous = json.loads(gzip.decompress(CATALOG.read_bytes())) if CATALOG.exists() else json.loads(OUTPUT.read_text(encoding="utf-8"))
     municipalities = load_nj_municipalities()
     nj_pool = []
     with zipfile.ZipFile(refresh_nj_archive()) as archive:
-        county_files = sorted(name for name in archive.namelist() if name.endswith(" 26 RE.txt"))
+        county_files = sorted(name for name in archive.namelist() if name.endswith(f" {NJ_YEAR%100:02} RE.txt"))
         if len(county_files) != 21:
             raise RuntimeError(f"Expected 21 New Jersey county files, found {len(county_files)}")
         for name in county_files:
-            county = name.removesuffix(" 26 RE.txt")
+            county = name.removesuffix(f" {NJ_YEAR%100:02} RE.txt")
             with archive.open(name) as raw, io.TextIOWrapper(raw, encoding="latin1") as stream:
                 nj_pool.extend(nj_candidates(stream, county, municipalities))
-    nj = geocode_nj(nj_pool, per_county=12)
-    pa = geocode_chester(chester_candidates())
-    records = sorted(nj + pa, key=lambda x: x["_rank"], reverse=True)
+    pa = chester_candidates()
+    if not pa or not nj_pool:
+        raise RuntimeError("Missing source candidates")
+    prior = {p["id"]:p for p in previous}
+    records = []
+    for row in nj_pool + pa:
+        key = row["id"]
+        if not key:
+            raise RuntimeError("Missing parcel ID")
+        base = row.pop("addressBase").strip().title()
+        town = row["municipality"]
+        row["address"] = f"{base}, {town}, {row['state']}"
+        row["locationOnly"] = not bool(re.match(r"^[1-9]\d*\b",base))
+        old = prior.get(key,{})
+        if old.get("address","").split(",")[0].casefold() == base.casefold() and old.get("address","").endswith(tuple("0123456789")):
+            row["address"] = old["address"]
+        row.pop("_rank",None)
+        records.append(row)
+    unique = {}
     for row in records:
-        row.pop("_rank", None)
+        first = unique.setdefault(row["id"],row)
+        if first != row:
+            first["conflict"] = True
+    records = list(unique.values())
     # Keep every property that has appeared in an earlier screen. New official
     # candidates are added and refreshed, but an older Keep/Passed/Screened
     # property never vanishes just because it falls outside today's source cut.
     current_ids = {row["id"] for row in records}
-    records.extend(row for row in previous if row["id"] not in current_ids)
+    records.extend({**row,"retained":True} for row in previous if row["id"] not in current_ids)
     previous_by_id = {row["id"]: row for row in previous}
+    previous_check = json.loads(STATUS_OUTPUT.read_text(encoding="utf-8")).get("lastChecked") if STATUS_OUTPUT.exists() else None
+    preserve_dates(records, previous_by_id, previous_check)
     new_sites = sum(1 for row in records if row["id"] not in previous_by_id)
 
     def comparable(row: dict) -> dict:
-        return {key: value for key, value in row.items() if key != "sourceChecked"}
+        return {key: value for key, value in row.items() if key not in {"sourceChecked", "addedOn", "addedBy"}}
 
     updated_sites = sum(
         1
@@ -443,16 +413,12 @@ def main() -> None:
     )
     # A daily check should not rewrite every property just to change its checked
     # date. Preserve that date when the underlying screened records are identical.
-    without_check_date = lambda items: [
-        {key: value for key, value in row.items() if key != "sourceChecked"}
-        for row in items
-    ]
-    if previous and without_check_date(previous) == without_check_date(records):
-        previous_dates = {row["id"]: row.get("sourceChecked", CHECKED) for row in previous}
-        for row in records:
-            row["sourceChecked"] = previous_dates.get(row["id"], CHECKED)
-    OUTPUT.parent.mkdir(parents=True, exist_ok=True)
-    OUTPUT.write_text(json.dumps(records, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    for row in records:
+        old = previous_by_id.get(row["id"])
+        if old and comparable(old) == comparable(row):
+            row["sourceChecked"] = old.get("sourceChecked", CHECKED)
+    CATALOG.parent.mkdir(parents=True,exist_ok=True)
+    CATALOG.write_bytes(gzip.compress(json.dumps(records,separators=(",",":"),ensure_ascii=False).encode(),compresslevel=5,mtime=0))
     STATUS_OUTPUT.write_text(
         json.dumps(
             {
@@ -467,7 +433,7 @@ def main() -> None:
         + "\n",
         encoding="utf-8",
     )
-    print(f"Wrote {len(records)} verified public records to {OUTPUT}")
+    print(f"Wrote {len(records)} screened public records to {CATALOG}")
     print(f"Refresh summary: {new_sites} new, {updated_sites} updated")
 
 

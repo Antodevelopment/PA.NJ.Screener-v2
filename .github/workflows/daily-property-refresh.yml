@@ -26,10 +26,8 @@ jobs:
         uses: actions/cache@v4
         with:
           path: |
-            data/modiv-2026.zip
-            data/modiv-2026.meta.json
-            data/nj-geocodes.json
-            data/chester-geocodes.json
+            data/modiv-*.zip
+            data/modiv-*.meta.json
           key: property-refresh-${{ runner.os }}-${{ github.run_id }}
           restore-keys: |
             property-refresh-${{ runner.os }}-
@@ -42,12 +40,12 @@ jobs:
 
       - name: Save any refreshed data
         run: |
-          if git diff --quiet -- app/data/real-parcels.json app/data/refresh-status.json; then
+          if git diff --quiet -- public/inventory.bin app/data/refresh-status.json; then
             echo "No property or check-date changes"
             exit 0
           fi
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add app/data/real-parcels.json app/data/refresh-status.json
+          git add public/inventory.bin app/data/refresh-status.json
           git commit -m "Daily property data refresh"
           git push

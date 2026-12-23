@@ -38,17 +38,32 @@ function appStore() {
   return getStore({ name: "matts-deal-screener", consistency: "strong" });
 }
 
+function previewPath(){
+  return process.env.NETLIFY ? undefined : process.env.LOCAL_SCREENER_STATE;
+}
+
 async function readState(): Promise<AppState> {
+  const file=previewPath();
+  if(file){
+    const {readFile}=await import("node:fs/promises");
+    return {...emptyState(),...JSON.parse(await readFile(file,"utf8"))};
+  }
   const saved = await appStore().get("state", { type: "json" }) as AppState | null;
   return saved ?? emptyState();
 }
 
 async function writeState(state: AppState) {
+  const file=previewPath();
+  if(file){
+    const {writeFile}=await import("node:fs/promises");
+    await writeFile(file,JSON.stringify(state));
+    return;
+  }
   await appStore().setJSON("state", state);
 }
 
 export async function GET() {
-  return Response.json(await readState());
+  return Response.json({...await readState(),preview:!!previewPath()},{headers:{"Cache-Control":"no-store"}});
 }
 
 export async function POST(request: Request) {
